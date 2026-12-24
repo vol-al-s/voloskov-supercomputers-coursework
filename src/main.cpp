@@ -173,7 +173,7 @@ void process_batch(
     int thread_count
 ) {
 #ifdef USE_OPENMP
-    #pragma omp parallel for schedule(dynamic, 8) num_threads(thread_count)
+    #pragma omp parallel for schedule(static) num_threads(thread_count)
     for (long long i = 0;
          i < static_cast<long long>(batch.size()); ++i) {
 
