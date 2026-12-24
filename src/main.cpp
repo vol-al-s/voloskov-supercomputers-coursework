@@ -13,10 +13,15 @@
 #include <unordered_set>
 #include <vector>
 
+#ifdef USE_OPENMP
+#include <omp.h>
+#endif
+
 using Count = std::uint64_t;
 namespace fs = std::filesystem;
 
 constexpr int CATEGORY_COUNT = 4;
+constexpr std::size_t BATCH_SIZE = 4096;
 
 const std::array<std::string, CATEGORY_COUNT> CATEGORIES = {
     "Criminal", "Civil", "Family", "UNKNOWN"
@@ -25,7 +30,6 @@ const std::array<std::string, CATEGORY_COUNT> CATEGORIES = {
 struct WordStats {
     Count tf = 0;
     Count df = 0;
-
     std::array<Count, CATEGORY_COUNT> category_tf{};
     std::array<Count, CATEGORY_COUNT> category_df{};
 };
@@ -39,6 +43,11 @@ struct Statistics {
 
     std::array<Count, CATEGORY_COUNT> category_docs{};
     std::array<Count, CATEGORY_COUNT> category_tokens{};
+};
+
+struct Record {
+    int category;
+    std::string text;
 };
 
 const std::unordered_set<std::string>& stopwords() {
@@ -69,52 +78,30 @@ int get_category(const std::string& value) {
     return CATEGORY_COUNT - 1;
 }
 
-void add_token(
-    const std::string& token,
-    std::unordered_map<std::string, Count>& document_words
-) {
-    if (token.size() < 2) {
-        return;
-    }
-
-    if (token == "entity" ||
-        token == "section" ||
-        token == "act") {
-        return;
-    }
-
-    if (stopwords().count(token)) {
-        return;
-    }
-
-    ++document_words[token];
-}
-
 void process_document(
     const std::string& text,
     int category,
     Statistics& stats
 ) {
+    // Локальный словарь одного документа нужен для правильного DF.
     std::unordered_map<std::string, Count> document_words;
 
     std::string token;
-    Count document_tokens = 0;
 
     auto finish_token = [&]() {
-        if (!token.empty()) {
-            std::size_t old_size = document_words.size();
+        if (token.size() >= 2 &&
+            token != "entity" &&
+            token != "section" &&
+            token != "act" &&
+            stopwords().count(token) == 0) {
 
-            add_token(token, document_words);
-
-            if (document_words.size() > old_size ||
-                document_words.find(token) != document_words.end()) {
-                // Token acceptance is accounted for below.
-            }
-
-            token.clear();
+            ++document_words[token];
         }
+
+        token.clear();
     };
 
+    // Нормализация и выделение английских слов.
     for (unsigned char ch : text) {
         if (ch >= 'A' && ch <= 'Z') {
             token.push_back(static_cast<char>(ch - 'A' + 'a'));
@@ -129,17 +116,10 @@ void process_document(
 
     finish_token();
 
-    for (const auto& entry : document_words) {
-        document_tokens += entry.second;
-    }
-
     ++stats.documents;
     ++stats.category_docs[category];
 
-    stats.total_tokens += document_tokens;
-    stats.category_tokens[category] += document_tokens;
-
-    if (document_tokens == 0) {
+    if (document_words.empty()) {
         ++stats.empty_after_filter;
     }
 
@@ -147,14 +127,75 @@ void process_document(
         const std::string& word = entry.first;
         Count frequency = entry.second;
 
+        stats.total_tokens += frequency;
+        stats.category_tokens[category] += frequency;
+
         WordStats& current = stats.words[word];
 
         current.tf += frequency;
-        current.df++;
+        ++current.df;
 
         current.category_tf[category] += frequency;
-        current.category_df[category]++;
+        ++current.category_df[category];
     }
+}
+
+void merge_statistics(
+    Statistics& destination,
+    const Statistics& source
+) {
+    destination.documents += source.documents;
+    destination.total_tokens += source.total_tokens;
+    destination.empty_after_filter += source.empty_after_filter;
+
+    for (int i = 0; i < CATEGORY_COUNT; ++i) {
+        destination.category_docs[i] += source.category_docs[i];
+        destination.category_tokens[i] += source.category_tokens[i];
+    }
+
+    for (const auto& entry : source.words) {
+        WordStats& dst = destination.words[entry.first];
+        const WordStats& src = entry.second;
+
+        dst.tf += src.tf;
+        dst.df += src.df;
+
+        for (int i = 0; i < CATEGORY_COUNT; ++i) {
+            dst.category_tf[i] += src.category_tf[i];
+            dst.category_df[i] += src.category_df[i];
+        }
+    }
+}
+
+void process_batch(
+    const std::vector<Record>& batch,
+    std::vector<Statistics>& local_stats,
+    int thread_count
+) {
+#ifdef USE_OPENMP
+    #pragma omp parallel for schedule(dynamic, 8) num_threads(thread_count)
+    for (long long i = 0;
+         i < static_cast<long long>(batch.size()); ++i) {
+
+        int tid = omp_get_thread_num();
+
+        process_document(
+            batch[static_cast<std::size_t>(i)].text,
+            batch[static_cast<std::size_t>(i)].category,
+            local_stats[tid]
+        );
+    }
+#else
+    (void)thread_count;
+
+    for (const Record& record : batch) {
+        process_document(
+            record.text,
+            record.category,
+            local_stats[0]
+        );
+    }
+#endif
 }
 
 void write_results(
@@ -164,7 +205,6 @@ void write_results(
 ) {
     fs::create_directories(output_dir);
 
-    // General statistics
     {
         std::ofstream out(output_dir / "summary.csv");
 
@@ -177,12 +217,11 @@ void write_results(
         out << "total_tokens," << stats.total_tokens << '\n';
         out << "unique_words," << stats.words.size() << '\n';
         out << "empty_after_filter," << stats.empty_after_filter << '\n';
-        out << "elapsed_seconds"
+        out << "elapsed_seconds,"
             << std::fixed << std::setprecision(6)
             << elapsed << '\n';
     }
 
-    // Category statistics
     {
         std::ofstream out(output_dir / "category_summary.csv");
 
@@ -202,12 +241,12 @@ void write_results(
     using Entry = std::pair<std::string, const WordStats*>;
 
     std::vector<Entry> words;
+    words.reserve(stats.words.size());
 
     for (const auto& item : stats.words) {
         words.emplace_back(item.first, &item.second);
     }
 
-    // Frequency table, alphabetical order
     std::sort(words.begin(), words.end(),
         [](const Entry& a, const Entry& b) {
             return a.first < b.first;
@@ -242,7 +281,6 @@ void write_results(
         }
     }
 
-    // Top words
     {
         std::ofstream out(output_dir / "top_words.csv");
 
@@ -313,16 +351,30 @@ void write_results(
 int main(int argc, char** argv) {
     if (argc < 3) {
         std::cerr
-            << "Usage: sequential OUTPUT_DIR INPUT.tsv [INPUT.tsv ...]\n";
+            << "Usage: program OUTPUT_DIR INPUT.tsv [INPUT.tsv ...]\n";
         return 1;
     }
 
     try {
         fs::path output_dir = argv[1];
 
-        Statistics stats;
+        int thread_count = 1;
+
+#ifdef USE_OPENMP
+        omp_set_dynamic(0);
+        thread_count = omp_get_max_threads();
+#endif
+
+        std::vector<Statistics> local_stats(
+            static_cast<std::size_t>(thread_count)
+        );
+
+        std::vector<Record> batch;
+        batch.reserve(BATCH_SIZE);
 
         auto start = std::chrono::steady_clock::now();
+
+        Count input_documents = 0;
 
         for (int file_index = 2; file_index < argc; ++file_index) {
             fs::path input_path = argv[file_index];
@@ -341,14 +393,10 @@ int main(int argc, char** argv) {
                 if (line.empty()) continue;
 
                 std::size_t first = line.find('\t');
-
-                if (first == std::string::npos) {
-                    throw std::runtime_error("Invalid TSV row");
-                }
-
                 std::size_t second = line.find('\t', first + 1);
 
-                if (second == std::string::npos) {
+                if (first == std::string::npos ||
+                    second == std::string::npos) {
                     throw std::runtime_error("Invalid TSV row");
                 }
 
@@ -358,12 +406,29 @@ int main(int argc, char** argv) {
 
                 std::string text = line.substr(second + 1);
 
-                process_document(
-                    text,
+                batch.push_back({
                     get_category(category),
-                    stats
-                );
+                    std::move(text)
+                });
+
+                ++input_documents;
+
+                if (batch.size() >= BATCH_SIZE) {
+                    process_batch(batch, local_stats, thread_count);
+                    batch.clear();
+                }
             }
+        }
+
+        if (!batch.empty()) {
+            process_batch(batch, local_stats, thread_count);
+            batch.clear();
+        }
+
+        Statistics total_stats;
+
+        for (const Statistics& local : local_stats) {
+            merge_statistics(total_stats, local);
         }
 
         auto end = std::chrono::steady_clock::now();
@@ -371,12 +436,25 @@ int main(int argc, char** argv) {
         double elapsed =
             std::chrono::duration<double>(end - start).count();
 
-        write_results(stats, output_dir, elapsed);
+        if (total_stats.documents != input_documents) {
+            throw std::runtime_error("Document count mismatch");
+        }
 
-        std::cout << "SEQUENTIAL COMPLETED\n";
-        std::cout << "Documents: " << stats.documents << '\n';
-        std::cout << "Tokens: " << stats.total_tokens << '\n';
-        std::cout << "Unique words: " << stats.words.size() << '\n';
+        write_results(total_stats, output_dir, elapsed);
+
+        std::cout << "PROCESSING COMPLETED\n";
+        std::cout << "Mode: "
+#ifdef USE_OPENMP
+                  << "OpenMP\n";
+#else
+                  << "Sequential\n";
+#endif
+        std::cout << "Threads: " << thread_count << '\n';
+        std::cout << "Documents: " << total_stats.documents << '\n';
+        std::cout << "Tokens: " << total_stats.total_tokens << '\n';
+        std::cout << "Unique words: " << total_stats.words.size() << '\n';
+        std::cout << "Empty after filtering: "
+                  << total_stats.empty_after_filter << '\n';
         std::cout << "Time: " << std::fixed
                   << std::setprecision(6)
                   << elapsed << " seconds\n";
