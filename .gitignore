@@ -6,3 +6,11 @@
 *.o
 
 /mpi_test
+
+# Local data and generated files
+/data/
+/results/
+/bin/
+/build/
+/hosts_cn01
+/mpi_test

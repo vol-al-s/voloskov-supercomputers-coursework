@@ -179,19 +179,36 @@ void process_batch(
     int thread_count
 ) {
 #ifdef USE_OPENMP
-    #pragma omp parallel for schedule(static) num_threads(thread_count)
-    for (long long i = 0;
-         i < static_cast<long long>(batch.size()); ++i) {
 
-        int tid = omp_get_thread_num();
+    if (thread_count > 1) {
 
-        process_document(
-            batch[static_cast<std::size_t>(i)].text,
-            batch[static_cast<std::size_t>(i)].category,
-            local_stats[tid]
-        );
+        #pragma omp parallel for schedule(static) num_threads(thread_count)
+        for (long long i = 0;
+             i < static_cast<long long>(batch.size()); ++i) {
+
+            int tid = omp_get_thread_num();
+
+            process_document(
+                batch[static_cast<std::size_t>(i)].text,
+                batch[static_cast<std::size_t>(i)].category,
+                local_stats[tid]
+            );
+        }
+
+    } else {
+
+        // При одном потоке избегаем накладных расходов OpenMP.
+        for (const Record& record : batch) {
+            process_document(
+                record.text,
+                record.category,
+                local_stats[0]
+            );
+        }
     }
+
 #else
+
     (void)thread_count;
 
     for (const Record& record : batch) {
@@ -201,6 +218,7 @@ void process_batch(
             local_stats[0]
         );
     }
+
 #endif
 }
 
