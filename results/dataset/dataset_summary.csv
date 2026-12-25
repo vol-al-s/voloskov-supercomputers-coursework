@@ -1,0 +1,12 @@
+metric,value
+documents,63568
+total_characters,536132870
+total_tokens,82284437
+unique_estimated_words,Calculated in main C++ program
+average_characters,8434.01
+median_characters,3498.0
+p90_characters,20905
+p95_characters,29617
+max_characters,521891
+average_tokens,1294.43
+empty_documents,0
